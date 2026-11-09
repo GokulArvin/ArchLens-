@@ -1,5 +1,5 @@
 import { Outlet, Link, useLocation } from 'react-router-dom'
-import { Eye, GitBranch, Layers, AlertTriangle, FileText } from 'lucide-react'
+import { Eye, GitBranch, Layers, Workflow } from 'lucide-react'
 
 export default function Layout() {
   const location = useLocation()
@@ -8,6 +8,7 @@ export default function Layout() {
     { path: '/', label: 'Dashboard', icon: Layers },
     { path: '/diagram', label: 'Diagram Analysis', icon: Eye },
     { path: '/repository', label: 'Repository Analysis', icon: GitBranch },
+    { path: '/analysis', label: 'End-to-end Analysis', icon: Workflow },
   ]
 
   return (
@@ -25,7 +26,7 @@ export default function Layout() {
         <nav className="flex-1 p-4 space-y-1">
           {navItems.map((item) => {
             const Icon = item.icon
-            const active = location.pathname === item.path
+            const active = item.path === '/' ? location.pathname === '/' : location.pathname === item.path || location.pathname.startsWith(`${item.path}/`)
             return (
               <Link
                 key={item.path}

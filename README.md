@@ -282,7 +282,16 @@ ArchLens/
    pip install -r requirements.txt
    ```
 
-4. **Configure environment variables:**
+4. **Download the planned CV model weights:**
+   ```powershell
+   python scripts/prepare_cv_models.py
+   ```
+   This downloads CLIP ViT-B/32 and EasyOCR's English detection/recognition
+   weights (about 431 MB total) into the gitignored `backend/models/` cache.
+   The CV pipeline uses OCR labels only above its confidence threshold and
+   leaves weak CLIP classifications as `unknown`.
+
+5. **Configure environment variables:**
    ```bash
    cp backend/.env.example backend/.env
    ```
@@ -309,7 +318,7 @@ ArchLens/
    `OLLAMA_BASE_URL` in the root `.env`. The Compose default points to Ollama
    running on the host machine via `host.docker.internal`.
 
-5. **Start the FastAPI development server:**
+6. **Start the FastAPI development server:**
    ```bash
    uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
    ```
@@ -503,8 +512,15 @@ If you don't have a CUDA GPU, install torch/torchvision from the CPU wheel
 index first to avoid a multi-GB download (same pinned versions either way):
 
 ```bash
-pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
+```
+
+Download the planned CLIP and EasyOCR model weights before analyzing a
+diagram:
+
+```bash
+python scripts/prepare_cv_models.py
 ```
 
 YOLOv8n weights (`backend/models/yolov8n.pt`, gitignored) auto-download on

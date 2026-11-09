@@ -75,63 +75,22 @@ IMPORTANT RULES:
 
 
 RCA_USER_PROMPT_TEMPLATE = """
-# ArchLens Root Cause Analysis
+Analyze this finding using only the supplied evidence. Do not invent causes,
+commits, or relationships. If the evidence does not establish a cause, say so.
+Keep every field concise and cite only evidence IDs shown below.
 
-## Intended Architecture
-{intended_architecture}
+Finding: {violation}
+Path: {dependency_path}
+Rule: {architecture_rule}
+Intended graph: {intended_architecture}
+Current graph: {current_architecture}
+Commit: {git_commit}
+Diff: {diff}
+Code: {code_context}
+Evidence index: {evidence_items}
 
-## Current Architecture
-{current_architecture}
-
-## Detected Violation
-{violation}
-
-## Dependency Path
-{dependency_path}
-
-## Architecture Rule
-{architecture_rule}
-
-## Git Commit
-{git_commit}
-
-## Relevant Diff
-{diff}
-
-## Source Code Context
-{code_context}
-
-## Available Evidence
-
-The following evidence items are the ONLY sources you may cite:
-
-{evidence_items}
-
-## Your Tasks
-
-1. Explain the detected architecture violation.
-2. Identify the most likely root cause, if supported by evidence.
-3. Identify affected architectural components.
-4. Cite evidence IDs supporting your claims.
-5. Recommend a corrective action consistent with the intended architecture.
-6. If the evidence is insufficient, clearly say so rather than guessing.
-
-Return ONLY valid JSON matching this schema:
-
-{{
-    "violation_explanation": "string",
-    "root_cause": "string",
-    "evidence": ["E001", "E002"],
-    "affected_components": ["component_name"],
-    "recommendation": "string",
-    "confidence": 0.0
-}}
-
-IMPORTANT:
-- Evidence must contain only supplied evidence IDs.
-- Do not invent evidence IDs.
-- Confidence must be a number between 0.0 and 1.0.
-- Use an empty evidence list if no evidence supports the analysis.
+Return JSON only with this shape:
+{{"violation_explanation":"","root_cause":"","evidence":[],"affected_components":[],"recommendation":"","confidence":0.0}}
 """
 
 
@@ -534,6 +493,66 @@ class RCAAnalyzer:
     # PROMPT CONSTRUCTION
     # -----------------------------------------------------
 
+    @staticmethod
+    def _compact_architecture(graph: Any, violation: Dict[str, Any]) -> Any:
+        if not isinstance(graph, dict):
+            return graph
+
+        components = graph.get("components", [])
+        relationships = graph.get("relationships", [])
+        if not isinstance(components, list) or not isinstance(relationships, list):
+            return graph
+
+        terms = {
+            str(violation.get(key, "")).lower()
+            for key in ("source", "target")
+            if violation.get(key)
+        }
+        selected_components = [
+            component for component in components
+            if any(
+                term in str(component.get(field, "")).lower()
+                for term in terms
+                for field in ("id", "name")
+            )
+        ]
+        selected_ids = {
+            str(component.get("id"))
+            for component in selected_components
+            if component.get("id")
+        }
+        selected_relationships = [
+            edge for edge in relationships
+            if edge.get("source") in selected_ids
+            or edge.get("target") in selected_ids
+        ]
+
+        if not selected_components:
+            selected_components = components[:8]
+        if not selected_relationships:
+            selected_relationships = relationships[:12]
+
+        return {
+            "component_count": len(components),
+            "relationship_count": len(relationships),
+            "components": [
+                {
+                    key: component.get(key)
+                    for key in ("id", "name", "type")
+                    if component.get(key) is not None
+                }
+                for component in selected_components[:8]
+            ],
+            "relationships": [
+                {
+                    key: edge.get(key)
+                    for key in ("source", "target", "type")
+                    if edge.get(key) is not None
+                }
+                for edge in selected_relationships[:12]
+            ],
+        }
+
     def _build_prompt(
         self,
         evidence_package: Dict[str, Any]
@@ -547,35 +566,96 @@ class RCAAnalyzer:
             "evidence_items", []
         )
 
+        evidence_index = []
+        for item in evidence_items:
+            evidence_type = item.get("type", "evidence")
+            content = item.get("content")
+            if evidence_type == "conformance_finding":
+                compact_content = "See detected violation above."
+            elif evidence_type == "source_code" and isinstance(content, dict):
+                compact_content = {
+                    "file": content.get("file"),
+                    "line_numbers": content.get("line_numbers", []),
+                }
+            elif evidence_type == "git_blame" and isinstance(content, list):
+                grouped_blame = {}
+                for entry in content:
+                    commit_hash = entry.get("commit_hash", "unknown")
+                    group = grouped_blame.setdefault(
+                        commit_hash,
+                        {
+                            "commit_hash": commit_hash,
+                            "author": entry.get("author", ""),
+                            "date": entry.get("date", ""),
+                            "lines": [],
+                        },
+                    )
+                    if entry.get("line"):
+                        group["lines"].append(entry["line"])
+                compact_content = [
+                    {**entry, "lines": entry["lines"][:8]}
+                    for entry in list(grouped_blame.values())[:3]
+                ]
+            elif evidence_type == "introducing_commit" and isinstance(content, dict):
+                compact_content = {
+                    key: content.get(key)
+                    for key in ("commit_hash", "message", "author", "date")
+                    if content.get(key)
+                }
+            elif evidence_type == "git_history" and isinstance(content, list):
+                compact_content = [
+                    {
+                        key: entry.get(key)
+                        for key in ("commit_hash", "message", "date")
+                        if entry.get(key)
+                    }
+                    for entry in content[:3]
+                ]
+            elif evidence_type == "architecture_graph":
+                compact_content = "See architecture graphs above."
+            else:
+                compact_content = content
+
+            evidence_index.append({
+                "evidence_id": item.get("evidence_id"),
+                "type": evidence_type,
+                "description": item.get("description", ""),
+                "content": compact_content,
+            })
+
         code_context = evidence_package.get(
             "code_context",
             evidence_package.get("code", {})
         )
+        if isinstance(code_context, dict):
+            code_context = dict(code_context)
+            if isinstance(code_context.get("content"), str):
+                code_context["content"] = code_context["content"][:2000]
 
         return RCA_USER_PROMPT_TEMPLATE.format(
             intended_architecture=json.dumps(
-                evidence_package.get(
+                self._compact_architecture(evidence_package.get(
                     "intended_architecture",
                     evidence_package.get(
                         "architecture_rule", {}
                     )
-                ),
-                indent=2,
+                ), violation),
+                separators=(",", ":"),
                 default=str
             ),
 
             current_architecture=json.dumps(
-                evidence_package.get(
-                    "current_architecture",
-                    {}
+                self._compact_architecture(
+                    evidence_package.get("current_architecture", {}),
+                    violation,
                 ),
-                indent=2,
+                separators=(",", ":"),
                 default=str
             ),
 
             violation=json.dumps(
                 violation,
-                indent=2,
+                separators=(",", ":"),
                 default=str
             ),
 
@@ -589,32 +669,32 @@ class RCAAnalyzer:
                 evidence_package.get(
                     "architecture_rule", {}
                 ),
-                indent=2,
+                separators=(",", ":"),
                 default=str
             ),
 
             git_commit=json.dumps(
-                evidence_package.get(
-                    "commit", {}
-                ),
-                indent=2,
+                {
+                    key: evidence_package.get("commit", {}).get(key)
+                    for key in ("commit_hash", "message", "author", "date")
+                    if isinstance(evidence_package.get("commit"), dict)
+                    and evidence_package.get("commit", {}).get(key)
+                },
+                separators=(",", ":"),
                 default=str
             ),
 
-            diff=evidence_package.get(
-                "diff",
-                "No diff available"
-            ),
+            diff=str(evidence_package.get("diff", "No diff available"))[:2000],
 
             code_context=json.dumps(
                 code_context,
-                indent=2,
+                separators=(",", ":"),
                 default=str
             ),
 
             evidence_items=json.dumps(
-                evidence_items,
-                indent=2,
+                evidence_index,
+                separators=(",", ":"),
                 default=str
             ),
         )

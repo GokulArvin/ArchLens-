@@ -74,3 +74,37 @@ class RegionProposalSegmenter:
                 contour_points=[[float(p[0][0]), float(p[0][1])] for p in contour],
             ))
         return proposals
+
+    def propose_filled_regions(self, img_bgr: np.ndarray) -> list[RegionProposal]:
+        """Find substantial blue/cyan filled boxes, common in architecture diagrams.
+
+        This deliberately detects geometry only. It does not infer a component
+        label from fill color, so downstream alignment still has to establish
+        component identity.
+        """
+        h, w = img_bgr.shape[:2]
+        image_area = h * w
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, np.array((80, 30, 30)), np.array((140, 255, 255)))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        proposals = []
+        for contour in contours:
+            x, y, cw, ch = cv2.boundingRect(contour)
+            area = cv2.contourArea(contour)
+            fraction = area / image_area if image_area else 0.0
+            # Reject tiny icons and broad page backgrounds; retain box-shaped
+            # regions with enough colored interior to be stable detections.
+            if fraction < 0.002 or fraction > 0.35 or min(cw, ch) < 24:
+                continue
+            fill_ratio = area / max(1, cw * ch)
+            if fill_ratio < 0.45 or max(cw / ch, ch / cw) > 5:
+                continue
+            proposals.append(RegionProposal(
+                bbox=[float(x), float(y), float(x + cw), float(y + ch)],
+                area=float(area),
+                contour_points=[[float(p[0][0]), float(p[0][1])] for p in contour],
+            ))
+        return proposals

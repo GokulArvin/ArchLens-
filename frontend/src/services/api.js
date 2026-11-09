@@ -9,6 +9,15 @@ export const api = {
     const res = await axios.post(`${API_BASE}/analyze-diagram`, formData)
     return res.data
   },
+  analyzeAndCheck: async (file, repoPath, language = 'python', manualMappings = '{}') => {
+    const formData = new FormData()
+    formData.append('file', file)
+    formData.append('repo_path', repoPath)
+    formData.append('language', language)
+    formData.append('manual_mappings_json', manualMappings || '{}')
+    const res = await axios.post(`${API_BASE}/analyze-and-check`, formData)
+    return res.data
+  },
   analyzeRepository: async (repoPath, language = 'python') => {
     const res = await axios.post(`${API_BASE}/analyze-repository`, {
       repo_path: repoPath,
@@ -23,12 +32,13 @@ export const api = {
     })
     return res.data
   },
-  analyzeViolation: async (violation, repoPath, sourceFile, targetSymbol) => {
+  analyzeViolation: async (violation, repoPath, sourceFile, targetSymbol, reportId) => {
     const res = await axios.post(`${API_BASE}/analyze-violation`, {
       violation,
       repo_path: repoPath,
       source_file: sourceFile,
       target_symbol: targetSymbol,
+      report_id: reportId,
     })
     return res.data
   },

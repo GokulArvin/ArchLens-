@@ -15,6 +15,7 @@ import ast
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
+from urllib.parse import urlsplit
 import logging
 
 from app.schemas.models import ComponentType, RelationshipType
@@ -79,7 +80,7 @@ class PythonASTParser(BaseLanguageParser):
             logger.warning(f"Syntax error in {file_path}: {e}")
             return {"file": file_path, "error": str(e)}
 
-        visitor = _PythonASTVisitor()
+        visitor = _PythonASTVisitor(_module_url_variables(tree))
         visitor.visit(tree)
 
         return {
@@ -89,7 +90,9 @@ class PythonASTParser(BaseLanguageParser):
             "from_imports": visitor.from_imports,
             "function_calls": visitor.function_calls,
             "functions": visitor.functions,
+            "api_operations": visitor.api_operations,
             "call_targets": visitor.call_targets,  # Sprint 3
+            "service_call_hosts": visitor.service_call_hosts,
         }
 
     def parse_directory(self, dir_path: str) -> List[Dict[str, Any]]:
@@ -106,14 +109,17 @@ class PythonASTParser(BaseLanguageParser):
 class _PythonASTVisitor(ast.NodeVisitor):
     """AST visitor to extract architectural entities."""
 
-    def __init__(self):
+    def __init__(self, url_variables: Optional[Dict[str, str]] = None):
         self.classes: List[Dict[str, Any]] = []
         self.imports: List[str] = []
         self.from_imports: List[Dict[str, Any]] = []
         self.function_calls: List[str] = []
         self.functions: List[str] = []
+        self.api_operations: List[Dict[str, Any]] = []
         # Sprint 3: structured call targets for cross-module CALLS edge extraction
         self.call_targets: List[Dict[str, str]] = []
+        self.url_variables = url_variables or {}
+        self.service_call_hosts: List[str] = []
 
     def visit_ClassDef(self, node: ast.ClassDef):
         bases = [ast.unparse(b) for b in node.bases]
@@ -141,9 +147,46 @@ class _PythonASTVisitor(ast.NodeVisitor):
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
         self.functions.append(node.name)
+        for decorator in node.decorator_list:
+            self.api_operations.extend(self._route_operations(decorator, node.name))
         self.generic_visit(node)
 
     visit_AsyncFunctionDef = visit_FunctionDef
+
+    @staticmethod
+    def _route_operations(decorator: ast.AST, handler: str) -> List[Dict[str, Any]]:
+        call = decorator if isinstance(decorator, ast.Call) else None
+        function = call.func if call else decorator
+        if not isinstance(function, ast.Attribute):
+            return []
+
+        route_method = function.attr.lower()
+        if route_method not in {"route", "api_route", "get", "post", "put", "patch", "delete", "head", "options"}:
+            return []
+        if not call or not call.args or not isinstance(call.args[0], ast.Constant) or not isinstance(call.args[0].value, str):
+            return []
+
+        path = call.args[0].value
+        methods = [route_method.upper()] if route_method != "route" and route_method != "api_route" else ["GET"]
+        for keyword in call.keywords:
+            if keyword.arg == "methods" and isinstance(keyword.value, (ast.List, ast.Tuple, ast.Set)):
+                methods = [
+                    item.value.upper()
+                    for item in keyword.value.elts
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str)
+                ]
+
+        return [
+            {
+                "method": method,
+                "path": path,
+                "confidence": 1.0,
+                "source": "static_route_decorator",
+                "handler": handler,
+            }
+            for method in methods
+            if method in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+        ]
 
     def visit_Call(self, node: ast.Call):
         try:
@@ -153,9 +196,93 @@ class _PythonASTVisitor(ast.NodeVisitor):
                 obj_name = ast.unparse(node.func.value)
                 method_name = node.func.attr
                 self.call_targets.append({"object": obj_name, "method": method_name})
+
+                if method_name.lower() in {
+                    "get", "post", "put", "patch", "delete", "request"
+                }:
+                    url_index = 1 if method_name.lower() == "request" else 0
+                    url_node = (
+                        node.args[url_index]
+                        if len(node.args) > url_index
+                        else next(
+                            (kw.value for kw in node.keywords if kw.arg == "url"),
+                            None,
+                        )
+                    )
+                    host = _http_host_from_expression(
+                        url_node, self.url_variables
+                    )
+                    if host and host not in self.service_call_hosts:
+                        self.service_call_hosts.append(host)
         except Exception:
             pass
         self.generic_visit(node)
+
+
+def _module_url_variables(tree: ast.AST) -> Dict[str, str]:
+    """Resolve literal URL bases and common environment-variable defaults."""
+    result: Dict[str, str] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+            continue
+
+        value = node.value
+        url = value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else None
+        if not url and isinstance(value, ast.Call) and value.args:
+            function = ast.unparse(value.func)
+            if function in {"os.getenv", "os.environ.get"} and len(value.args) > 1:
+                default = value.args[1]
+                if isinstance(default, ast.Constant) and isinstance(default.value, str):
+                    url = default.value
+
+        if not url or not url.lower().startswith(("http://", "https://")):
+            continue
+
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if isinstance(target, ast.Name):
+                result[target.id] = url
+
+    return result
+
+
+def _http_host_from_expression(
+    node: Optional[ast.AST], url_variables: Dict[str, str]
+) -> Optional[str]:
+    """Find the known service host in a literal, variable, or formatted URL."""
+    if node is None:
+        return None
+
+    if isinstance(node, ast.Name):
+        value = url_variables.get(node.id)
+        return urlsplit(value).hostname if value else None
+
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        value = node.value
+        if value.lower().startswith(("http://", "https://")):
+            return urlsplit(value).hostname
+        return None
+
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "format"
+    ):
+        return _http_host_from_expression(node.func.value, url_variables)
+
+    if isinstance(node, ast.JoinedStr):
+        for part in node.values:
+            if isinstance(part, ast.FormattedValue):
+                host = _http_host_from_expression(part.value, url_variables)
+                if host:
+                    return host
+            elif isinstance(part, ast.Constant) and isinstance(part.value, str):
+                if part.value.lower().startswith(("http://", "https://")):
+                    host = urlsplit(part.value).hostname
+                    if host:
+                        return host
+
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -403,8 +530,12 @@ class DependencyGraphBuilder:
                 "metadata": {
                     "functions": file_data.get("functions", []),
                     "classes_full": file_data.get("classes", []),
+                    "api_operations": file_data.get("api_operations", []),
+                    "api_operations_complete": True,
                 },
             }
+
+        service_module_map = self._build_service_module_map(module_file_map)
 
         # Second pass: resolve internal dependencies
         for file_data in parsed_files:
@@ -477,6 +608,26 @@ class DependencyGraphBuilder:
                             source_module, target, RelationshipType.INHERITS.value, 0.9
                         )
 
+        # Resolve statically known HTTP URL hosts to service roots within the
+        # repository (for example, Docker host "demo_orders" to package "orders").
+        for file_data in parsed_files:
+            if "error" in file_data:
+                continue
+            source_module = self._path_to_module(
+                file_data["file"], repo_root_path
+            )
+            for host in file_data.get("service_call_hosts", []):
+                target_module = self._resolve_service_host(
+                    host, service_module_map
+                )
+                if target_module and target_module != source_module:
+                    self._add_edge_with_confidence(
+                        source_module,
+                        target_module,
+                        RelationshipType.DEPENDS_ON.value,
+                        0.85,
+                    )
+
         return {
             "schema_version": "1.0.0",
             "id": f"gc-{repo_root_path.name}",
@@ -491,6 +642,51 @@ class DependencyGraphBuilder:
                 "language": "python",
             },
         }
+
+    @staticmethod
+    def _build_service_module_map(
+        module_file_map: Dict[str, str],
+    ) -> Dict[str, str]:
+        """Map top-level service names to their representative source module."""
+        candidates: Dict[str, List[str]] = {}
+        ignored_names = {"app", "api", "main", "run", "src", "tests"}
+        for module_name in module_file_map:
+            parts = module_name.lower().split(".")
+            service_name = (
+                parts[1]
+                if len(parts) > 1 and parts[0] in {"services", "apps"}
+                else parts[0]
+            )
+            if service_name in ignored_names:
+                continue
+            candidates.setdefault(service_name, []).append(module_name)
+
+        service_map: Dict[str, str] = {}
+        for service_name, modules in candidates.items():
+            service_map[service_name] = min(
+                modules,
+                key=lambda module: (
+                    0 if module.rsplit(".", 1)[-1] in {"app", "run", "main"} else 1,
+                    1 if module.rsplit(".", 1)[-1] in {"models", "model", "schemas", "schema"} else 0,
+                    module,
+                ),
+            )
+        return service_map
+
+    @staticmethod
+    def _resolve_service_host(
+        host: str, service_module_map: Dict[str, str]
+    ) -> Optional[str]:
+        normalized = host.lower().replace("-", "_")
+        candidates = [normalized]
+        if normalized.startswith("demo_"):
+            candidates.append(normalized[5:])
+        if normalized.endswith("_service"):
+            candidates.append(normalized[:-8])
+        for candidate in candidates:
+            if candidate in service_module_map:
+                return service_module_map[candidate]
+        return None
 
     def _add_edge_with_confidence(self, source: str, target: str, rel_type: str, confidence: float) -> None:
         """Add a directed edge with explicit confidence, deduplicating by source+target+type."""

@@ -25,6 +25,7 @@ from app.schemas.models import (
     ConformanceReport,
 )
 from app.services.report_service import save_report
+from app.services.repository_source import RepositorySourceError, resolve_repository_source
 
 
 router = APIRouter()
@@ -205,6 +206,9 @@ async def check_conformance(body: dict):
             ruleset=body.get("ruleset"),
         )
 
+    except HTTPException:
+        raise
+
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
 
@@ -345,6 +349,7 @@ async def check_repository_conformance(body: dict):
         )
 
     try:
+        repo_path = resolve_repository_source(repo_path)
         # 1. Recover the current architecture from source code.
         current = recovery_pipeline.analyze_repository(
             repo_path,
@@ -361,6 +366,20 @@ async def check_repository_conformance(body: dict):
         aligned_intended = alignment_result["aligned_intended_graph"]
 
         mapping = alignment_result["mapping"]
+        unresolved_components = alignment_result["unresolved_components"]
+        unresolved_relationships = alignment_result["unresolved_relationships"]
+        if unresolved_components or unresolved_relationships:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Architecture alignment is incomplete "
+                    f"({len(unresolved_components)} unresolved components, "
+                    f"{len(unresolved_relationships)} unresolved relationships); "
+                    "conformance was not evaluated. Add manual mappings or "
+                    "provide a clearer diagram."
+                ),
+            )
+
         matched_repository_ids = set(mapping.values())
 
         # 3. Restrict deterministic comparison to successfully
@@ -423,6 +442,12 @@ async def check_repository_conformance(body: dict):
                 "summary": alignment_result["summary"],
             },
         )
+
+    except HTTPException:
+        raise
+
+    except RepositorySourceError as error:
+        raise HTTPException(status_code=400, detail=str(error))
 
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))

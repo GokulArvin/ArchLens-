@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { UploadCloud, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react'
 import { api } from '../services/api'
+import { GraphResults, errorMessage } from '../components/GraphResults'
 
 export default function DiagramAnalysis() {
   const [file, setFile] = useState(null)
@@ -17,7 +18,7 @@ export default function DiagramAnalysis() {
       const data = await api.analyzeDiagram(file)
       setResult(data)
     } catch (err) {
-      setError(err?.response?.data?.detail || err.message)
+      setError(errorMessage(err))
     } finally {
       setLoading(false)
     }
@@ -70,21 +71,7 @@ export default function DiagramAnalysis() {
         </div>
       )}
 
-      {result && (
-        <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-6 space-y-4">
-          <h3 className="text-lg font-semibold text-white flex items-center gap-2">
-            <CheckCircle2 className="w-5 h-5 text-emerald-400" />
-            Extracted Intended Graph (G_I)
-          </h3>
-          <div className="text-sm text-slate-400">
-            Components detected: <strong className="text-white">{result.components?.length || 0}</strong> | 
-            Relationships: <strong className="text-white">{result.relationships?.length || 0}</strong>
-          </div>
-          <pre className="p-4 bg-slate-900 rounded-lg text-xs text-slate-300 overflow-x-auto max-h-96">
-            {JSON.stringify(result, null, 2)}
-          </pre>
-        </div>
-      )}
+      {result && <><GraphResults title="Extracted intended graph (Gᵢ)" graph={result} /><p className="text-xs text-slate-500">Diagram: {result.filename || file?.name || 'Uploaded image'}{result.diagram_id && ` · ID ${result.diagram_id}`}</p></>}
     </div>
   )
 }

@@ -20,6 +20,7 @@ from app.schemas.models import (
     RuleSet,
 )
 from app.schemas.vocabulary import DEFAULT_FORBIDDEN_DEPENDENCIES, DEFAULT_ALLOWED_DEPENDENCIES
+from app.modules.interface_contracts import operation_key
 
 logger = logging.getLogger(__name__)
 
@@ -540,7 +541,69 @@ class ConformanceEngine:
         cycle_results = self.cycle_rule.apply(G_I, G_C)
         violations.extend(cycle_results)
 
-        # 5. Compute summary across 5-verdict taxonomy
+        # 5. Compare route-level contracts when both graphs carry interface
+        # metadata. OCR-only omissions are uncertain unless the intended graph
+        # explicitly marks its route list complete.
+        for component_id in set(G_I.nodes).intersection(G_C.nodes):
+            intended_metadata = G_I.nodes[component_id].get("metadata") or {}
+            current_metadata = G_C.nodes[component_id].get("metadata") or {}
+            intended_operations = intended_metadata.get("api_operations") or []
+            current_operations = current_metadata.get("api_operations") or []
+            if not intended_operations:
+                continue
+
+            intended_by_key = {
+                operation_key(operation): operation
+                for operation in intended_operations
+                if isinstance(operation, dict) and operation.get("method") and operation.get("path")
+            }
+            current_by_key = {
+                operation_key(operation): operation
+                for operation in current_operations
+                if isinstance(operation, dict) and operation.get("method") and operation.get("path")
+            }
+
+            for key, expected_operation in intended_by_key.items():
+                if key in current_by_key:
+                    continue
+                confidence = float(expected_operation.get("confidence", 1.0))
+                verdict = MISSING if confidence >= max(self.confidence_threshold, 0.8) else UNCERTAIN
+                violations.append({
+                    "verdict": verdict,
+                    "violation_type": ViolationType.INTERFACE_VIOLATION.value,
+                    "source": component_id,
+                    "target": component_id,
+                    "expected": key,
+                    "actual": "not found in statically declared routes",
+                    "severity": "medium" if verdict == MISSING else "low",
+                    "confidence": confidence if verdict == MISSING else min(confidence, 0.59),
+                    "description": f"Documented API operation {key} was not found in the implementation.",
+                    "evidence": {"intended_operation": expected_operation},
+                })
+
+            for key, actual_operation in current_by_key.items():
+                if key in intended_by_key:
+                    continue
+                complete = bool(intended_metadata.get("api_operations_complete"))
+                verdict = UNEXPECTED if complete else UNCERTAIN
+                confidence = float(actual_operation.get("confidence", 1.0))
+                violations.append({
+                    "verdict": verdict,
+                    "violation_type": ViolationType.INTERFACE_VIOLATION.value,
+                    "source": component_id,
+                    "target": component_id,
+                    "expected": "not listed in intended API operations",
+                    "actual": key,
+                    "severity": "medium" if verdict == UNEXPECTED else "low",
+                    "confidence": confidence if complete else min(confidence, 0.59),
+                    "description": f"Implemented API operation {key} is not listed in the intended architecture.",
+                    "evidence": {
+                        "current_operation": actual_operation,
+                        "intended_operations_complete": complete,
+                    },
+                })
+
+        # 6. Compute summary across 5-verdict taxonomy
         summary = {
             "total_violations": len(violations),
             "verdicts": {

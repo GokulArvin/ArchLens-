@@ -64,7 +64,7 @@ def test_analyze_and_check_persists_aligned_conformance_report(tmp_path, monkeyp
     assert len(stored.json()["current_graph"]["components"]) >= 4
 
 
-def test_analyze_and_check_uses_real_region_fallback(tmp_path, monkeypatch):
+def test_analyze_and_check_rejects_incomplete_region_fallback_alignment(tmp_path, monkeypatch):
     sample_repo = Path(__file__).resolve().parents[1] / "fixtures" / "sample_repo"
     repository_root = Path(__file__).resolve().parents[3]
     diagram_path = repository_root / "data" / "diagrams" / "raw" / "gcp_microservices_demo.png"
@@ -90,10 +90,5 @@ def test_analyze_and_check_uses_real_region_fallback(tmp_path, monkeypatch):
         files={"file": (diagram_path.name, diagram_path.read_bytes(), "image/png")},
     )
 
-    assert response.status_code == 200, response.text
-    result = response.json()
-    assert result["report_id"]
-    assert result["alignment"]["mapping"]["0"] == "controllers.order_controller"
-    stored = client.get(f"/api/v1/report/{result['report_id']}")
-    assert stored.status_code == 200
-    assert stored.json()["intended_graph"]["metadata"]["component_detection_method"] == "region_proposal"
+    assert response.status_code == 422, response.text
+    assert "alignment is incomplete" in response.json()["detail"].lower()

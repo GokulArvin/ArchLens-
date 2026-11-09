@@ -15,7 +15,7 @@ COPY backend/requirements.txt backend/requirements.txt
 # CPU-only torch wheels first (same pinned versions, same approach documented
 # in README.md) - this container has no GPU, and the default PyPI wheel pulls
 # in multi-GB CUDA runtime packages it would never use.
-RUN pip install --no-cache-dir torch==2.5.1 torchvision==0.20.1 \
+RUN pip install --no-cache-dir torch==2.6.0 torchvision==0.21.0 \
     --index-url https://download.pytorch.org/whl/cpu \
     && pip install --no-cache-dir -r backend/requirements.txt
 

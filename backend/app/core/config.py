@@ -43,6 +43,7 @@ class Settings(BaseSettings):
 
     UPLOAD_DIR: str = "data/uploads"
     RESULTS_DIR: str = "data/results"
+    REPOSITORY_CACHE_DIR: str = "data/repositories"
 
     # ─── Computer Vision ──────────────────────────────────────────
 
@@ -73,6 +74,7 @@ class Settings(BaseSettings):
 
     GIT_MAX_COMMITS: int = 1000
     GIT_BLAME_DEPTH: int = 10
+    GIT_CLONE_DEPTH: int = 0  # 0 fetches full history; positive values use a shallow clone.
 
     # ─── Evaluation ───────────────────────────────────────────────
 

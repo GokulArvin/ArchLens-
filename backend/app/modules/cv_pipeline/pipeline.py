@@ -24,6 +24,7 @@ from abc import ABC, abstractmethod
 import logging
 
 from app.modules.cv_pipeline.segmentation import RegionProposalSegmenter
+from app.modules.interface_contracts import extract_ocr_operations
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +34,31 @@ ALLOWED_INPUT_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 DEFAULT_MAX_SIZE = 1920  # longest side, in pixels; aspect ratio preserved
 DEFAULT_CLAHE_CLIP_LIMIT = 2.0
 DEFAULT_CLAHE_TILE_GRID_SIZE = (8, 8)
+DEFAULT_CLIP_TYPE_MIN_CONFIDENCE = 0.8
+COMPONENT_TYPE_LABEL_ALIASES = {
+    "database": ("database", "db", "postgres", "postgresql", "mysql", "mongodb"),
+    "service": ("service", "microservice", "backend"),
+    "queue": ("queue", "message queue", "event bus", "kafka", "rabbitmq"),
+    "gateway": ("gateway", "api gateway", "ingress"),
+    "frontend": ("frontend", "front end", "user interface", "ui"),
+    "cache": ("cache", "redis", "memcached"),
+    "external": ("external", "third party", "third-party"),
+}
 
 
-def select_component_type(clip_scores: Dict[str, float]) -> str:
+def component_type_from_label(label: str) -> Optional[str]:
+    normalized_label = label.strip().lower().replace("_", " ")
+    return next(
+        (component_type for component_type, aliases in COMPONENT_TYPE_LABEL_ALIASES.items() if normalized_label in aliases),
+        None,
+    )
+
+
+def select_component_type(
+    clip_scores: Dict[str, float],
+    label: Optional[str] = None,
+    min_confidence: float = DEFAULT_CLIP_TYPE_MIN_CONFIDENCE,
+) -> str:
     """Pick the winning CLIP type, or "unknown" if CLIP produced no real signal.
 
     Audit-pass fix: CLIPClassifier.classify() returns all-zero scores when
@@ -44,9 +67,16 @@ def select_component_type(clip_scores: Dict[str, float]) -> str:
     mistyped every single component as a database whenever CLIP wasn't
     available - this guards that case explicitly instead.
     """
+    if label and (label_type := component_type_from_label(label)):
+        return label_type
+
     if not clip_scores or not any(clip_scores.values()):
         return "unknown"
-    return max(clip_scores, key=clip_scores.get)
+
+    winner = max(clip_scores, key=clip_scores.get)
+    if float(clip_scores[winner]) < min_confidence:
+        return "unknown"
+    return winner
 
 
 class BaseComponentDetector(ABC):
@@ -327,6 +357,7 @@ class CLIPClassifier:
     def __init__(self):
         self.model = None
         self.preprocess_fn = None
+        self.load_error = None
         self._load_clip()
 
     def _load_clip(self):
@@ -340,9 +371,11 @@ class CLIPClassifier:
             # Shares the cache dir with ComponentEmbedder (embeddings.py) so
             # the ~338MB ViT-B/32 weights are only ever downloaded once.
             self.model, self.preprocess_fn = clip.load("ViT-B/32", device=device, download_root=str(DEFAULT_DOWNLOAD_ROOT))
+            self.model.eval()
             self.device = device
             logger.info("CLIP model loaded successfully")
         except Exception as e:
+            self.load_error = str(e)
             logger.warning(f"CLIP not available: {e}")
 
     def classify(self, region: np.ndarray) -> Dict[str, float]:
@@ -354,11 +387,13 @@ class CLIPClassifier:
         import torch
         from PIL import Image
 
+        if region is None or region.size == 0:
+            return {t: 0.0 for t in self.COMPONENT_TYPE_MAP.values()}
         pil_img = Image.fromarray(cv2.cvtColor(region, cv2.COLOR_BGR2RGB))
         image_input = self.preprocess_fn(pil_img).unsqueeze(0).to(self.device)
         text_tokens = clip.tokenize(self.COMPONENT_PROMPTS).to(self.device)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             logits_per_image, _ = self.model(image_input, text_tokens)
             probs = logits_per_image.softmax(dim=-1).cpu().numpy()[0]
 
@@ -385,6 +420,10 @@ class CVPipeline:
         self.region_segmenter = RegionProposalSegmenter()
         self.use_region_fallback = self.config.get("use_region_fallback", True)
         self.clip_classifier = CLIPClassifier()
+        self.ocr_enabled = self.config.get("use_ocr", True)
+        self.ocr_model_storage_directory = self.config.get("ocr_model_storage_directory")
+        self.ocr_reader = None
+        self._ocr_init_attempted = False
 
     def analyze(self, image_path: str) -> Dict[str, Any]:
         """
@@ -412,7 +451,11 @@ class CVPipeline:
         detection_method = "yolo"
         if not raw_detections and self.use_region_fallback:
             raw_detections = self._region_proposal_detections(img)
-            detection_method = "region_proposal"
+            detection_method = (
+                "filled_region"
+                if any(det.get("class_name", "").startswith("filled_region_") for det in raw_detections)
+                else "region_proposal"
+            )
 
         # Stage 6: CLIP classification on each detected region
         components = []
@@ -420,17 +463,50 @@ class CVPipeline:
             x1, y1, x2, y2 = [int(v) for v in det["bbox"]]
             region = img[y1:y2, x1:x2]
             clip_scores = self.clip_classifier.classify(region)
-            comp_type = select_component_type(clip_scores)
+            ocr_result = self._read_component_label(region)
+            ocr_confidence = float(ocr_result.confidence) if ocr_result else 0.0
+            ocr_text = ocr_result.text.strip() if ocr_result else ""
+            use_ocr_name = bool(ocr_text) and ocr_confidence >= self.config.get("ocr_min_confidence", 0.45)
+            name = ocr_text if use_ocr_name else det.get("class_name", "unknown")
+            type_label = ocr_text if use_ocr_name else det.get("class_name", "")
+            comp_type = select_component_type(
+                clip_scores,
+                label=type_label,
+                min_confidence=self.config.get("clip_type_min_confidence", DEFAULT_CLIP_TYPE_MIN_CONFIDENCE),
+            )
+            clip_max_confidence = max(clip_scores.values(), default=0.0)
+            type_source = (
+                "ocr_label" if component_type_from_label(type_label)
+                else "clip" if comp_type != "unknown" and clip_max_confidence >= self.config.get("clip_type_min_confidence", DEFAULT_CLIP_TYPE_MIN_CONFIDENCE)
+                else "unknown"
+            )
+            api_operations = extract_ocr_operations(
+                getattr(self, "_last_ocr_results", []),
+                min_confidence=self.config.get("ocr_operation_min_confidence", 0.55),
+            )
 
             components.append({
                 "id": str(i),
-                "name": det.get("class_name", "unknown"),
+                "name": name,
                 "type": comp_type,
                 "bbox": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
                 "confidence": det["confidence"],
                 "clip_scores": clip_scores,
                 "metadata": {
                     "detection_method": detection_method,
+                    "name_source": "ocr" if use_ocr_name else "detector",
+                    "type_source": type_source,
+                    **({
+                        "api_operations": api_operations,
+                        "api_operations_complete": False,
+                    } if api_operations else {}),
+                    **({
+                        "ocr": {
+                            "text": ocr_text,
+                            "confidence": ocr_confidence,
+                            "bbox": ocr_result.bbox,
+                        }
+                    } if ocr_result else {}),
                     **({"contour_points": det["contour_points"]} if det.get("contour_points") else {}),
                 },
             })
@@ -456,6 +532,39 @@ class CVPipeline:
         )
         return result
 
+    def _read_component_label(self, region: np.ndarray):
+        """Return the strongest OCR result for a detected component crop.
+
+        OCR is optional at runtime so diagrams can still be reviewed when
+        EasyOCR or its local weights are unavailable. The bootstrap script
+        installs and downloads those planned dependencies and models.
+        """
+        self._last_ocr_results = []
+        if not getattr(self, "ocr_enabled", False):
+            return None
+        if not self._ocr_init_attempted:
+            self._ocr_init_attempted = True
+            try:
+                from app.modules.cv_pipeline.ocr import RegionOCR
+
+                if self.ocr_model_storage_directory:
+                    self.ocr_reader = RegionOCR(model_storage_directory=self.ocr_model_storage_directory)
+                else:
+                    self.ocr_reader = RegionOCR()
+            except Exception as exc:
+                logger.warning("OCR unavailable; keeping detector label: %s", exc)
+                self.ocr_enabled = False
+                return None
+        if self.ocr_reader is None:
+            return None
+        try:
+            results = self.ocr_reader.read_text(region)
+            self._last_ocr_results = results
+            return max(results, key=lambda result: result.confidence) if results else None
+        except Exception as exc:
+            logger.warning("OCR failed for a component crop: %s", exc)
+            return None
+
     def _region_proposal_detections(self, img: np.ndarray) -> List[Dict[str, Any]]:
         """Turn the retained contour segmenter into a conservative detector fallback.
 
@@ -463,7 +572,14 @@ class CVPipeline:
         low confidence and provenance stay attached so alignment can abstain
         or a reviewer can supply explicit mappings.
         """
-        proposals = self.region_segmenter.propose_regions(img)
+        # Filled service boxes are a stronger geometric signal than contours
+        # around their text and the page frame. Fall back to generic contours
+        # only when the diagram has no substantial blue/cyan filled boxes.
+        proposals = self.region_segmenter.propose_filled_regions(img)
+        proposal_source = "filled_region"
+        if not proposals:
+            proposals = self.region_segmenter.propose_regions(img)
+            proposal_source = "region_proposal"
         height, width = img.shape[:2]
         selected: List[Dict[str, Any]] = []
 
@@ -492,7 +608,7 @@ class CVPipeline:
                 "bbox": [x1, y1, x2, y2],
                 "confidence": 0.35,
                 "class_id": -1,
-                "class_name": f"region_{len(selected) + 1}",
+                "class_name": f"{proposal_source}_{len(selected) + 1}",
                 "contour_points": proposal.contour_points,
                 "box_area": box_area,
             })
@@ -519,7 +635,7 @@ class CVPipeline:
         if not components:
             return []
 
-        from app.modules.cv_pipeline.geometry_relations import detect_lines, propose_relations
+        from app.modules.cv_pipeline.geometry_relations import detect_lines, propose_directed_relations
         from app.schemas.models import ArchComponent, BoundingBox
 
         arch_components = [
@@ -527,5 +643,13 @@ class CVPipeline:
             for c in components
         ]
         lines = detect_lines(img)
-        candidates = propose_relations(lines, arch_components)
-        return [c.to_dict() for c in candidates]
+        candidates = propose_directed_relations(lines, arch_components, img)
+        relationships = []
+        for candidate in candidates:
+            relationship = candidate.to_dict()
+            relationship["metadata"] = {
+                "direction_verified": candidate.directed,
+                "direction_method": candidate.evidence.get("method"),
+            }
+            relationships.append(relationship)
+        return relationships

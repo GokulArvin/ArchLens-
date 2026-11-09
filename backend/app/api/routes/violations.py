@@ -8,6 +8,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException
 
 from app.services.report_service import get_report, save_report
+from app.services.repository_source import RepositorySourceError, resolve_repository_source
 from app.modules.git_evidence.extractor import GitEvidenceExtractor
 from app.modules.llm_rca.analyzer import RCAAnalyzer
 from app.schemas.models import GitCommit, GitEvidence, RCAOutput
@@ -141,6 +142,12 @@ async def analyze_violation(body: dict):
             status_code=400,
             detail="source_file is required when repo_path is supplied.",
         )
+
+    if repo_path:
+        try:
+            repo_path = resolve_repository_source(repo_path)
+        except RepositorySourceError as error:
+            raise HTTPException(status_code=400, detail=str(error))
 
     evidence_package: dict[str, Any] = {
         "violation": violation,

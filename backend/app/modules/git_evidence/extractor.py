@@ -435,9 +435,12 @@ class GitEvidenceExtractor:
             )
 
         # 3. Git blame
+        blame_lines = line_numbers
+        if blame_lines is None and code_context.get("found"):
+            blame_lines = code_context.get("line_numbers") or None
         blame_data = self.get_blame(
             source_file,
-            line_numbers
+            blame_lines
         )
 
         if blame_data:

@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { Eye, GitBranch, AlertTriangle, ShieldCheck, ArrowRight } from 'lucide-react'
+import { Eye, GitBranch, AlertTriangle, ShieldCheck, ArrowRight, Workflow } from 'lucide-react'
 
 export default function Dashboard() {
   const stats = [
@@ -73,6 +73,12 @@ export default function Dashboard() {
             </Link>
           </div>
         </div>
+      </div>
+
+      <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/5 p-6">
+        <h3 className="flex items-center gap-2 text-lg font-semibold text-white"><Workflow className="h-5 w-5 text-indigo-300" />Run the complete pipeline</h3>
+        <p className="mt-2 max-w-3xl text-sm text-slate-400">Submit one architecture diagram and a repository path to extract both graphs, check conformance, inspect findings, and request RCA with optional Git evidence.</p>
+        <Link to="/analysis" className="mt-4 inline-flex items-center gap-2 text-sm font-medium text-indigo-300 hover:text-indigo-200">Open end-to-end analysis <ArrowRight className="h-4 w-4" /></Link>
       </div>
     </div>
   )

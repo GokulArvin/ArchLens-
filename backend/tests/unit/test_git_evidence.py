@@ -203,3 +203,29 @@ def test_build_evidence_package(tmp_path):
     assert package["evidence_metadata"]["total_items"] > 0
     assert package["evidence_items"][0]["evidence_id"] == "E001"
 
+
+def test_build_evidence_package_limits_blame_to_relevant_code_context(tmp_path):
+    repo = Repo.init(tmp_path)
+    repo.config_writer().set_value("user", "name", "Test User").release()
+    repo.config_writer().set_value("user", "email", "test@example.com").release()
+    source = tmp_path / "sample.py"
+    lines = [f"value_{index} = {index}" for index in range(40)]
+    lines[20] = "target_marker = True"
+    source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    repo.index.add(["sample.py"])
+    repo.index.commit("Add source file")
+
+    package = GitEvidenceExtractor(str(tmp_path)).build_evidence_package(
+        {"source": "gateway", "target": "orders"},
+        "sample.py",
+        target_symbol="target_marker",
+    )
+
+    blame = next(
+        item["content"]
+        for item in package["evidence_items"]
+        if item["type"] == "git_blame"
+    )
+    assert len(blame) == len(package["code_context"]["line_numbers"])
+    assert len(blame) < 40
+

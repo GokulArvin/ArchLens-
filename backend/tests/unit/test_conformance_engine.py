@@ -91,6 +91,49 @@ def test_forbidden_dependency_detected(engine):
     assert result["summary"]["verdicts"][VIOLATION] >= 1
 
 
+def test_unlisted_operation_is_uncertain_when_ocr_contract_may_be_incomplete():
+    intended = make_graph([{
+        "id": "backend", "name": "Backend", "type": "service",
+        "metadata": {"api_operations": [{"method": "GET", "path": "/orders", "confidence": 0.95}]},
+    }], [], "intended")
+    current = make_graph([{
+        "id": "backend", "name": "Backend", "type": "service",
+        "metadata": {"api_operations": [
+            {"method": "GET", "path": "/orders", "confidence": 1.0},
+            {"method": "GET", "path": "/custSearch/{name}", "confidence": 1.0},
+        ]},
+    }], [], "current")
+
+    result = ConformanceEngine(ruleset={"name": "interfaces", "rules": []}).check_conformance(intended, current)
+
+    interface_findings = [item for item in result["violations"] if item.get("violation_type") == "interface_violation"]
+    assert result["verdict"] == UNCERTAIN
+    assert len(interface_findings) == 1
+    assert interface_findings[0]["actual"] == "GET /custsearch/{}"
+
+
+def test_unlisted_operation_is_unexpected_when_intended_interface_is_complete():
+    intended = make_graph([{
+        "id": "backend", "name": "Backend", "type": "service",
+        "metadata": {
+            "api_operations": [{"method": "GET", "path": "/orders", "confidence": 1.0}],
+            "api_operations_complete": True,
+        },
+    }], [], "intended")
+    current = make_graph([{
+        "id": "backend", "name": "Backend", "type": "service",
+        "metadata": {"api_operations": [
+            {"method": "GET", "path": "/orders", "confidence": 1.0},
+            {"method": "GET", "path": "/custSearch/{name}", "confidence": 1.0},
+        ]},
+    }], [], "current")
+
+    result = ConformanceEngine(ruleset={"name": "interfaces", "rules": []}).check_conformance(intended, current)
+
+    assert result["verdict"] == UNEXPECTED
+    assert result["violations"][0]["violation_type"] == "interface_violation"
+
+
 def test_cycle_detection(engine):
     """Verdict VIOLATION: Cycles in G_C must be flagged as cycle_violation."""
     components = [

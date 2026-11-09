@@ -102,3 +102,75 @@ def test_api_end_to_end_pipeline(sample_repo_path, example_data):
     assert "verdict" in result
     assert "violations" in result
     assert "summary" in result
+
+
+def test_repository_conformance_rejects_zero_component_alignment(monkeypatch):
+    """An empty alignment must not be reported as a conformant graph."""
+    from app.api.routes import conformance as conformance_route
+
+    monkeypatch.setattr(conformance_route, "resolve_repository_source", lambda path: path)
+
+    monkeypatch.setattr(
+        conformance_route.recovery_pipeline,
+        "analyze_repository",
+        lambda repo_path, language: {
+            "graph_type": "current",
+            "components": [{"id": "src.app", "name": "app", "type": "service"}],
+            "relationships": [],
+        },
+    )
+
+    response = client.post(
+        "/api/v1/check-conformance/repository",
+        json={
+            "repo_path": "unused-by-mocked-parser",
+            "language": "python",
+            "intended_graph": {
+                "graph_type": "intended",
+                "components": [
+                    {"id": "unknown.component", "name": "Unmatched", "type": "service"}
+                ],
+                "relationships": [],
+            },
+        },
+    )
+
+    assert response.status_code == 422
+    assert "incomplete" in response.json()["detail"]
+
+
+def test_repository_conformance_rejects_partial_component_alignment(monkeypatch):
+    """A partially compared architecture must not receive a conformance verdict."""
+    from app.api.routes import conformance as conformance_route
+
+    monkeypatch.setattr(conformance_route, "resolve_repository_source", lambda path: path)
+
+    monkeypatch.setattr(
+        conformance_route.recovery_pipeline,
+        "analyze_repository",
+        lambda repo_path, language: {
+            "graph_type": "current",
+            "components": [{"id": "src.app", "name": "app", "type": "service"}],
+            "relationships": [],
+        },
+    )
+
+    response = client.post(
+        "/api/v1/check-conformance/repository",
+        json={
+            "repo_path": "unused-by-mocked-parser",
+            "language": "python",
+            "intended_graph": {
+                "graph_type": "intended",
+                "components": [
+                    {"id": "gateway", "name": "Gateway", "type": "service"},
+                    {"id": "orders", "name": "Orders", "type": "service"},
+                ],
+                "relationships": [],
+            },
+            "manual_mappings": {"gateway": "src.app"},
+        },
+    )
+
+    assert response.status_code == 422
+    assert "1 unresolved components" in response.json()["detail"]
